@@ -9,7 +9,8 @@ from dataset import load_aligned, make_samples
 from model import Policy
 
 OUT = Path(__file__).parent / "policies"
-MODEL = "policy_best.pt"     # which trained policy to load
+MODEL = "policy_10k.pt"     # which trained policy to load
+STATS = None                 # "stats.pt" for policies trained with normalization, None for older ones
 VAL = [25, 26]               # episodes never trained on
 EP = 25                      # the one to animate
 N_HAND = 8
@@ -20,11 +21,18 @@ model = Policy()
 model.load_state_dict(torch.load(OUT / MODEL, map_location="cpu"))
 model.eval()
 
+if STATS:
+    st = torch.load(OUT / STATS)
+    mean, std = st["mean"], st["std"]                # (3,) each, from the training run
+else:
+    mean, std = torch.zeros(3), torch.ones(3)        # no normalization: x stays x
+
 
 def predict(sel):
     with torch.no_grad():
-        return model(torch.from_numpy(tips[sel]).float(),
-                     torch.from_numpy(obj[sel]).float()).numpy()       # (n,30,8,3)
+        x = (torch.from_numpy(tips[sel]).float() - mean) / std
+        o = (torch.from_numpy(obj[sel]).float() - mean) / std
+        return (model(x, o) * std + mean).numpy()    # (n,30,8,3), back in metres
 
 
 def rmse(a, b, axis=None):
