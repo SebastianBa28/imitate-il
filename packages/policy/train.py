@@ -13,10 +13,13 @@ OUT = Path(__file__).parent / "policies"          # packages/policy/policies
 
 VAL = {25, 26}         # episodes held out for validation
 OVERFIT = False        # True: train on episode 8 only, no augmentation (sanity check)
-EPOCHS = 2000          # paper value
+EPOCHS = 10000          # paper value
 BATCH = 32             # we can optimize it
 LR = 1e-4              # learning rate also we can optimize it
 device = "cuda" if torch.cuda.is_available() else "cpu"
+torch.set_float32_matmul_precision("high")   # TF32: faster matmuls, nearly the same accuracy
+LAST = OUT / "last.pt"   # full checkpoint (model + optimizer + epoch) for resuming
+RESUME = False           # True: continue from last.pt
 
 
 def to_torch(*arrays):
@@ -50,7 +53,7 @@ def main():
         tr = va = ep == 8
     else:
         va = np.isin(ep, list(VAL))
-        tr = ~va
+        tr = ~va & (ep >= 2)
     tr_x, tr_o, tr_y = to_torch(tips[tr], obj[tr], target[tr])
     va_x, va_o, va_y = to_torch(tips[va], obj[va], target[va])
     n = len(tr_x)
@@ -60,16 +63,24 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=LR)
     best, start = float("inf"), time.time()
 
+    first = 0
+    if RESUME and LAST.exists():
+        ck = torch.load(LAST, map_location=device)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        first, best = ck["epoch"] + 1, ck["best"]
+        print(f"resumed at epoch {first}, best val {100 * np.sqrt(best):.2f} cm")
+
     wandb.init(project="imitate-aria",
                config={"epochs": EPOCHS, "batch": BATCH, "lr": LR,
                        "val": sorted(VAL), "overfit": OVERFIT,
                        "train_samples": n, "val_samples": len(va_x)})
-    wandb.watch(model, log="all", log_freq=340)   # weight + gradient histograms, ~every 10 epochs
-
-    for epoch in range(EPOCHS):
+    wandb.watch(model, log="gradients", log_freq=1700)   
+    
+    for epoch in range(first,EPOCHS):
         model.train()                                    # training mode (dropout on)
         order = torch.randperm(n, device=device)         # shuffle every epoch
-        total = 0.0
+        total = torch.zeros((), device=device)
         for k in range(0, n, BATCH):
             idx = order[k:k + BATCH]
             x, o, y = tr_x[idx], tr_o[idx], tr_y[idx]
@@ -79,7 +90,8 @@ def main():
             opt.zero_grad()
             loss.backward()
             opt.step()
-            total += loss.item() * len(idx)
+            total += loss.detach() * len(idx)
+        total = total.item()                             # one GPU wait per epoch
 
         model.eval()                                     # evaluation mode (dropout off)
         with torch.no_grad():                            # no corrections needed here
@@ -97,7 +109,9 @@ def main():
             # sqrt(MSE) in cm: roughly "how far off is a fingertip, on average"
             print(f"epoch {epoch:4d}  train {train_cm:6.2f} cm  "
                   f"val {val_cm:6.2f} cm  ({time.time()-start:.0f} s)")
-
+        if epoch % 50 == 0:
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                        "epoch": epoch, "best": best}, LAST)
     wandb.finish()
 
 
