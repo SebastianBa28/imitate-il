@@ -9,11 +9,11 @@ from huggingface_hub import snapshot_download
 
 REPO_ID = "SebastianBa28/imitate-aria"
 FPS = 10
-BAD = {2, 3, 4, 5, 6, 14}
 # object point layout, from the dataset's meta/objects.json
 CUBE = slice(0, 250)     # "rubiks cube": points 0 to 249
 TRAY = slice(250, 700)   # "laptop" (our tray): points 250 to 699
 MAX_GAP = 5   # gaps shorter than this many frames get filled
+N_HAND = 8
 
 
 
@@ -21,7 +21,11 @@ def load_table() -> pa.Table:
     root = Path(snapshot_download(REPO_ID, repo_type="dataset",
                                   allow_patterns=["meta/*", "data/*"]))
     files = sorted(root.glob("data/**/*.parquet"))
-    return pa.concat_tables([pq.read_table(f) for f in files])
+    tables = [pq.read_table(f) for f in files]
+    new = [t for t in tables
+           if t.schema.field("observation.state").type.list_size == 3 * N_HAND]
+    print(f"files: {len(tables)}, new format: {len(new)}")
+    return pa.concat_tables(new)
 
 
 def col(table: pa.Table, name: str) -> np.ndarray:
@@ -32,7 +36,7 @@ def inspect(table: pa.Table) -> None:
     print("rows:", table.num_rows)
     for name in table.column_names:
         print(f"{name:35s} {col(table, name).shape}")
-    print("first state:\n", col(table, "observation.state")[0].reshape(5, 3))
+    print("first state:\n", col(table, "observation.state")[0].reshape(N_HAND, 3))
 
 
 def prepare_arrays(table: pa.Table):
@@ -41,7 +45,7 @@ def prepare_arrays(table: pa.Table):
     ep = col(table, "episode_index").astype(int)       # (637,)
     frame = col(table, "frame_index").astype(int)      # (637,)
 
-    tips = col(table, "observation.state").reshape(-1, 5, 3)
+    tips = col(table, "observation.state").reshape(-1, N_HAND, 3)
     tips_ok = col(table, "observation.state_valid") > 0.5       # True/False
 
     obj = col(table, "observation.object_points")               # (637, 700, 3)
@@ -61,6 +65,21 @@ def split_episodes(ep, frame, tips, obj) -> dict:
         data[int(e)] = {"tips": tips[rows], "obj": obj[rows]}
     return data
 
+def first_stable(obj: np.ndarray) -> int:
+    """First frame to keep: right after the last blank frame among the first 5."""
+    count = np.isfinite(obj).all(axis=2).sum(axis=1)    # valid points per frame
+    empty = np.where(count[:5] == 0)[0]                 # blank frame numbers
+    return empty[-1] + 1 if len(empty) else 0           # [-1] = the last one
+
+
+def clean(episodes: dict) -> dict:
+    out = {}
+    for i, e in episodes.items():
+        start = first_stable(e["obj"])                  # different per episode
+        out[i] = {"tips": fill_short_gaps(e["tips"][start:]),
+                  "obj": forward_fill(e["obj"][start:])}
+    return out
+
 
 def report(episodes: dict) -> None:
     """Print one line per episode and flag bad tracking."""
@@ -69,12 +88,7 @@ def report(episodes: dict) -> None:
         tips, obj = e["tips"], e["obj"]
         hand_ok = np.isfinite(tips).all(axis=(1, 2))
 
-        # first stable frame: look for blinks in the first 20 frames
-        count = np.isfinite(obj).all(axis=2).sum(axis=1)
-                # first stable frame: look for blinks in the first 20 frames
-        count = np.isfinite(obj).all(axis=2).sum(axis=1)
-        empty = np.where(count[:5] == 0)[0]
-        start = empty[-1] + 1 if len(empty) else 0
+        start = first_stable(obj)
         # wrong object: points far from, or well above, the hand
         pts = obj[start][np.isfinite(obj[start]).all(axis=1)]
         hand = tips[hand_ok].reshape(-1, 3)
@@ -126,22 +140,14 @@ def fill_short_gaps(tips: np.ndarray) -> np.ndarray:
                 tips[k] = (1 - w) * before + w * after
     return tips
 
-def clean(episodes: dict) -> dict:
-    out = {}
-    for i, e in episodes.items():
-        if i in BAD:
-            continue
-        out[i] = {"tips": fill_short_gaps(e["tips"][2:]),
-                  "obj": forward_fill(e["obj"][2:])}
-    return out
-
 
 
 def main() -> None:
+    inspect(load_table()) 
     episodes = split_episodes(*prepare_arrays(load_table()))
-    report(episodes)                       # check the raw data
+    episodes = clean(episodes) 
 
-    episodes = clean(episodes)             # drop bad demos, trim, fill gaps
+
     total = sum(len(e["tips"]) for e in episodes.values())
     print("kept:", sorted(episodes), "frames:", total)
 

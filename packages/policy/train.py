@@ -1,18 +1,18 @@
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
+import wandb
 
 from dataset import load_aligned, make_samples
 from model import Policy
 
-from pathlib import Path
-
 
 OUT = Path(__file__).parent / "policies"          # packages/policy/policies
 
-VAL = {0, 13}          # episodes held out for validation 
-OVERFIT = False         # True: train on episode 8 only, no augmentation (sanity check)
+VAL = {25, 26}         # episodes held out for validation
+OVERFIT = False        # True: train on episode 8 only, no augmentation (sanity check)
 EPOCHS = 2000          # paper value
 BATCH = 32             # we can optimize it
 LR = 1e-4              # learning rate also we can optimize it
@@ -60,6 +60,12 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=LR)
     best, start = float("inf"), time.time()
 
+    wandb.init(project="imitate-aria",
+               config={"epochs": EPOCHS, "batch": BATCH, "lr": LR,
+                       "val": sorted(VAL), "overfit": OVERFIT,
+                       "train_samples": n, "val_samples": len(va_x)})
+    wandb.watch(model, log="all", log_freq=340)   # weight + gradient histograms, ~every 10 epochs
+
     for epoch in range(EPOCHS):
         model.train()                                    # training mode (dropout on)
         order = torch.randperm(n, device=device)         # shuffle every epoch
@@ -80,11 +86,19 @@ def main():
             val = ((model(va_x, va_o) - va_y) ** 2).mean().item()
         if val < best:
             best = val
-            torch.save(model.state_dict(), OUT/"policy_best.pt")
+            torch.save(model.state_dict(), OUT / "policy_best.pt")
+
+        train_cm = 100 * np.sqrt(total / n)
+        val_cm = 100 * np.sqrt(val)
+        wandb.log({"train_cm": train_cm, "val_cm": val_cm,
+                   "best_val_cm": 100 * np.sqrt(best)}, step=epoch)
+
         if epoch % 20 == 0:
             # sqrt(MSE) in cm: roughly "how far off is a fingertip, on average"
-            print(f"epoch {epoch:4d}  train {100*np.sqrt(total/n):6.2f} cm  "
-                  f"val {100*np.sqrt(val):6.2f} cm  ({time.time()-start:.0f} s)")
+            print(f"epoch {epoch:4d}  train {train_cm:6.2f} cm  "
+                  f"val {val_cm:6.2f} cm  ({time.time()-start:.0f} s)")
+
+    wandb.finish()
 
 
 if __name__ == "__main__":
