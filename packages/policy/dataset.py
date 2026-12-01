@@ -10,10 +10,30 @@ from load_dataset import clean, load_table, prepare_arrays, split_episodes
 
 T_IN, T_OUT, N_POINTS = 10, 30, 500
 
+# --- data settings shared by train.py, aina_fit.py, evaluate.py, log_eval.py ---
+ALIGN = False          # False: the dataset is already in the robot frame (REVISION in load_dataset.py)
+VAL = {18, 19, 40, 45, 52}   # held out: nov27_23, nov27_24, nov30_12, nov30_17, nov30_24 (~10% of frames)
+FIRST_TRAIN = 2        # episodes 0 and 1 are the recovery ("drop") demos: not trained on
+BELOW_TABLE = -0.03    # m: an episode is cut where a hand point first goes this far below the table
+
+
+def cut_below_table(e: dict) -> dict:
+    """End the episode where the hand first goes below the table (hand pulled off the table edge)."""
+    low = np.where(np.nanmin(e["tips"][..., 2], axis=1) < BELOW_TABLE)[0]
+    return {k: v[:low[0]] for k, v in e.items()} if len(low) else e
+
 
 def load_aligned() -> dict:
     raw = clean(split_episodes(*prepare_arrays(load_table())))
+    if not ALIGN:
+        return {i: cut_below_table(e) for i, e in raw.items()}
     return {i: align_episode(e, raw[ANCHOR]) for i, e in raw.items()}
+
+
+def split(ep: np.ndarray):
+    """Sample episode numbers -> (train, val) masks."""
+    va = np.isin(ep, list(VAL))
+    return ~va & (ep >= FIRST_TRAIN), va
 
 
 def window_indices(t: int, T: int):
@@ -31,8 +51,9 @@ def pick_points(obj: np.ndarray, rng) -> np.ndarray:
     return rng.choice(numbers, N_POINTS, replace=len(numbers) < N_POINTS)
 
 
-def make_samples(episodes: dict):
+def make_samples(episodes: dict, return_t: bool = False):
     tips_in, obj_in, target, ep_ids = [], [], [], []
+    times = []                              # frame t of each sample (only returned with return_t=True)
     rng = np.random.default_rng(0)          # fixed seed: same choice every run
     for i, e in episodes.items():
         points = pick_points(e["obj"], rng)
@@ -48,8 +69,10 @@ def make_samples(episodes: dict):
             obj_in.append(o)
             target.append(y)
             ep_ids.append(i)
+            times.append(t)
 
-    return tuple(np.stack(a) for a in (tips_in, obj_in, target, ep_ids))
+    out = (tips_in, obj_in, target, ep_ids) + ((times,) if return_t else ())
+    return tuple(np.stack(a) for a in out)
 
 
 if __name__ == "__main__":

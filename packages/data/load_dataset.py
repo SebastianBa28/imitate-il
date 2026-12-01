@@ -8,6 +8,7 @@ import pyarrow.parquet as pq
 from huggingface_hub import snapshot_download
 
 REPO_ID = "SebastianBa28/imitate-aria"
+REVISION = "292209e130"   # Dec 1: 54 episodes in the robot frame. Old Aria-frame version (27 episodes): "e3c6b7deff"
 FPS = 10
 # object point layout, from the dataset's meta/objects.json
 CUBE = slice(0, 250)     # "rubiks cube": points 0 to 249
@@ -18,7 +19,7 @@ N_HAND = 8
 
 
 def load_table() -> pa.Table:
-    root = Path(snapshot_download(REPO_ID, repo_type="dataset",
+    root = Path(snapshot_download(REPO_ID, repo_type="dataset", revision=REVISION,
                                   allow_patterns=["meta/*", "data/*"]))
     files = sorted(root.glob("data/**/*.parquet"))
     tables = [pq.read_table(f) for f in files]
