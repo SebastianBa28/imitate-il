@@ -52,3 +52,7 @@ __pycache__/
 __pycache__/
 wandb/
 wandb/
+
+# training outputs (checkpoints, stats, evaluation plots)
+packages/policy/policies/
+wandb/

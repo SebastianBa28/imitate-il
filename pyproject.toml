@@ -1,0 +1,26 @@
+[project]
+name = "imitate-il"
+version = "0.1.0"
+description = "Train hand-trajectory policies (ours + AINA's) on the imitate-aria LeRobot dataset"
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = [
+    "numpy",
+    "torch>=2.7",
+    "matplotlib>=3.11.2",
+    "pyarrow>=26.0.1",
+    "huggingface-hub",   # downloads the dataset (packages/data/load_dataset.py)
+    "wandb",             # training / evaluation logging
+]
+
+[tool.uv]
+package = false  # standalone scripts, not an installable package
+
+# CUDA 12.8 builds of torch; everything else comes from PyPI
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
