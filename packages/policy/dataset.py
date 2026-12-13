@@ -5,15 +5,16 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "data"))
 
-from align import ANCHOR, align_episode
 from load_dataset import clean, load_table, prepare_arrays, split_episodes
 
 T_IN, T_OUT, N_POINTS = 10, 30, 500
+HAND = [5, 6, 7]       # the policy's hand points, of the 8 loaded: wrist, index knuckle, pinky knuckle
+PHASE_NAMES = {-1: "none", 0: "approach", 1: "closing", 2: "holding", 3: "opening", 4: "retreat"}   # dataset "phase"
 
-# --- data settings shared by train.py, aina_fit.py, evaluate.py, log_eval.py ---
-ALIGN = False          # False: the dataset is already in the robot frame (REVISION in load_dataset.py)
-VAL = {18, 19, 40, 45, 52}   # held out: nov27_23, nov27_24, nov30_12, nov30_17, nov30_24 (~10% of frames)
-FIRST_TRAIN = 2        # episodes 0 and 1 are the recovery ("drop") demos: not trained on
+# --- data settings shared by aina_fit.py, evaluate.py, log_eval.py ---
+VAL = set(range(5, 281, 10))   # held out: every 10th episode (28 of 281), spread over all recording sessions
+FIRST_TRAIN = 0        # aina-fp has no recovery demos: every episode not in VAL is trained on
+WANDB_ENTITY, WANDB_PROJECT = "oscarlovato1607-eth-zurich", "imitate-aria"   # where runs are logged
 BELOW_TABLE = -0.03    # m: an episode is cut where a hand point first goes this far below the table
 
 
@@ -24,10 +25,9 @@ def cut_below_table(e: dict) -> dict:
 
 
 def load_aligned() -> dict:
+    """Cleaned episodes (the dataset is already in the robot frame), each cut where the hand goes below the table."""
     raw = clean(split_episodes(*prepare_arrays(load_table())))
-    if not ALIGN:
-        return {i: cut_below_table(e) for i, e in raw.items()}
-    return {i: align_episode(e, raw[ANCHOR]) for i, e in raw.items()}
+    return {i: cut_below_table(e) for i, e in raw.items()}
 
 
 def split(ep: np.ndarray):
@@ -36,46 +36,66 @@ def split(ep: np.ndarray):
     return ~va & (ep >= FIRST_TRAIN), va
 
 
-def window_indices(t: int, T: int):
-    """Return (past, future): 10 and 30 frame numbers, kept within 0..T-1."""
-    Tp = [max(0,t-i) for i in range(9,-1,-1)]
-    Tf = [min(T-1, t+i) for i in range(1,31)]
+def window_indices(t: int, T: int, extra: int = 0):
+    """Return (past, future): 10 and 30 + extra frame numbers, kept within 0..T-1 (t may lie past the end: see pad)."""
+    Tp = [min(T-1, max(0,t-i)) for i in range(9,-1,-1)]
+    Tf = [min(T-1, t+i) for i in range(1,31+extra)]
     return Tp, Tf
 
 
-def pick_points(obj: np.ndarray, rng) -> np.ndarray:
-    """(T,700,3) -> 500 point numbers, the same for the whole episode."""
-    valid = np.isfinite(obj).all(axis=2)    
-    good = valid.all(axis=0)                
-    numbers = np.where(good)[0]             
-    return rng.choice(numbers, N_POINTS, replace=len(numbers) < N_POINTS)
+def all_points(obj: np.ndarray) -> bool:
+    """True if every one of the N_POINTS slots has a position in every frame (after load_dataset's fill).
+    Samples then use all slots in dataset order: cube first, box after (load_dataset.OBJECT_ID), so the
+    policy's object tokens line up with their cube / box labels."""
+    assert obj.shape[1] == N_POINTS, f"dataset has {obj.shape[1]} object points, the policy takes {N_POINTS}"
+    return bool(np.isfinite(obj).all())
 
 
-def make_samples(episodes: dict, return_t: bool = False):
-    tips_in, obj_in, target, ep_ids = [], [], [], []
-    times = []                              # frame t of each sample (only returned with return_t=True)
-    rng = np.random.default_rng(0)          # fixed seed: same choice every run
+def make_samples(episodes: dict, pad: int = 0, extra: int = 0) -> dict:
+    """One sample per frame t whose 10 past and 30 future frames have a tracked hand and a grasp label.
+    pad > 0 adds that many samples per episode after its last frame, as if the last frame went on (hand and
+    objects at rest, done = 1): their t is >= the episode's length. Training only (aina_fit.DONE_PAD); the
+    metrics use pad = 0.
+    extra > 0 makes target, grasp and done that many frames longer (t+1 .. t+30+extra), for training on a stale
+    observation (aina_fit.LAG_MAX): the trainer then picks 30 of them. The metrics use extra = 0.
+    Returns a dict of arrays (n = number of samples):
+      hand (n,10,3,3)    the HAND points, past 10 frames (t-9 .. t)
+      obj (n,10,500,3)   object points, same frames, in dataset slot order (cube 0-199, box 200-499)
+      target (n,30,3,3)  the HAND points, next 30 frames (t+1 .. t+30, the last frame repeats at the end)
+      grasp (n,30)       grasp flag of those 30 frames (1 = hand closed)
+      grasp_now (n,)     grasp flag at t
+      done (n,30)        1 for the future frames at or past the episode's last frame (every demo ends with the
+                         cube in the box and the hand at rest), else 0
+      phase (n,)         dataset phase at t (PHASE_NAMES)
+      ep (n,), t (n,)    episode and frame of t"""
+    out = {k: [] for k in ("hand", "obj", "target", "grasp", "grasp_now", "done", "phase", "ep", "t")}
     for i, e in episodes.items():
-        points = pick_points(e["obj"], rng)
-        for t in range(len(e["tips"])):
-            past, future = window_indices(t, len(e["tips"]))
-            x = e["tips"][past]                 # (10,5,3)
-            y = e["tips"][future]               # (30,5,3)
-            o = e["obj"][past][:, points]       # (10,500,3)
-
-            if not np.isfinite(x).all() or not np.isfinite(y).all():
+        if not all_points(e["obj"]):
+            print(f"episode {i}: an object is never seen, skipped")
+            continue
+        hand = e["tips"][:, HAND]
+        T = len(hand)
+        for t in range(T + pad):
+            past, future = window_indices(t, T, extra)
+            now = min(t, T - 1)
+            x, y, g = hand[past], hand[future], e["grasp"][future]
+            if not (np.isfinite(x).all() and np.isfinite(y).all() and np.isfinite(g).all()
+                    and np.isfinite(e["grasp"][now])):
                 continue
-            tips_in.append(x)
-            obj_in.append(o)
-            target.append(y)
-            ep_ids.append(i)
-            times.append(t)
-
-    out = (tips_in, obj_in, target, ep_ids) + ((times,) if return_t else ())
-    return tuple(np.stack(a) for a in out)
+            done = (t + np.arange(1, T_OUT + extra + 1) >= T - 1).astype(np.float32)
+            for k, v in (("hand", x), ("obj", e["obj"][past]), ("target", y), ("grasp", g),
+                         ("grasp_now", e["grasp"][now]), ("done", done), ("phase", e["phase"][now]),
+                         ("ep", i), ("t", t)):
+                out[k].append(v)
+    S = {k: np.stack(v) for k, v in out.items()}
+    for k in ("hand", "obj", "target", "grasp", "grasp_now", "done"):
+        S[k] = S[k].astype(np.float32)
+    return S
 
 
 if __name__ == "__main__":
-    tips_in, obj_in, target, ep_ids = make_samples(load_aligned())
-    print(tips_in.shape, obj_in.shape, target.shape, ep_ids.shape)
-    assert np.isfinite(obj_in).all(), "NaN left in object points"
+    S = make_samples(load_aligned())
+    print({k: v.shape for k, v in S.items()})
+    print("grasp=1 share: now", S["grasp_now"].mean().round(3), "| future", S["grasp"].mean().round(3),
+          "| done share:", S["done"].mean().round(3))
+    assert np.isfinite(S["obj"]).all(), "NaN left in object points"

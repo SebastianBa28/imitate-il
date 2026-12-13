@@ -1,7 +1,7 @@
 [project]
 name = "imitate-il"
 version = "0.1.0"
-description = "Train hand-trajectory policies (ours + AINA's) on the imitate-aria LeRobot dataset"
+description = "Train AINA's hand-trajectory policy on the RWR-Imitate/aina-fp LeRobot dataset"
 readme = "README.md"
 requires-python = "==3.12.*"
 dependencies = [

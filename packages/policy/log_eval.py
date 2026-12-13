@@ -9,43 +9,41 @@ from pathlib import Path
 import numpy as np
 import wandb
 
-from dataset import VAL, load_aligned, make_samples, split
+from dataset import VAL, WANDB_ENTITY, WANDB_PROJECT, load_aligned, make_samples, split
+from load_dataset import REPO_ID, REVISION
 from metrics import Context, load_predictor
 
 OUT = Path(__file__).parent / "policies"
 VAL = sorted(VAL)      # set in dataset.py
-# name -> (file in policies/, "ours" or "aina", stats file or None, what it is)
+# name -> (checkpoint in policies/ from aina_fit.py, what it is)
 POLICIES = {
-    # trained on the old Aria-frame data (dataset revision e3c6b7deff), evaluated there:
-    # "8pt 2000ep recovery": ("testing/policy_8pts.pt", "ours", None, "2000 ep, recovery, no norm, our aug"),
-    # "8pt 2000ep no recovery": ("testing/policy_without_recovery.pt", "ours", None, "2000 ep, no recovery, no norm"),
-    # "8pt 10k final": ("testing/policy_10k.pt", "ours", None, "10000 ep (last save 9950), no recovery, no norm"),
-    # "8pt norm only": ("testing/policy_with_norm.pt", "ours", "testing/stats.pt", "norm, our aug, stopped at 1300 ep"),
-    # "8pt overfit ep8": ("testing/overfit_8pts.pt", "ours", None, "trained on episode 8 only"),
-    # robot-frame data (Dec 1):
-    "robot ours best": ("policy_best.pt", "ours", None, "robot frame, 1000 ep, no recovery, no norm, our aug"),
-    "robot aina best": ("aina_best.pt", "aina", None, "robot frame, AINA network + recipe, 1001 ep, no recovery"),
+    "aina-fp cube/box ids": ("aina_best.pt", "aina-fp, 3 wrist points + grasp, cube/box ids, 1000 ep (erky9tjs)"),
+    # "aina-fp no ids": ("no_object_ids/aina_best.pt", "aina-fp, 3 wrist points + grasp, no object ids, 1000 ep"),
+    # "aina-fp grasp in + done": ("grasp_in_done/aina_best.pt", "as no ids L1 + grasp state input + done flag, 300 ep"),
+    "aina-fp no ids L1": ("no_ids_l1/aina_best.pt", "aina-fp, 3 wrist points + grasp, no object ids, L1 loss, 1000 ep"),
 }
-BASELINES = True       # also log [still], [const_vel], [nearest_train]
+BASELINES = True       # also log [still], [const_vel], [nearest_train] (the first and last with a grasp flag too)
 
 episodes = load_aligned()
-tips, obj, target, ep, t = make_samples(episodes, return_t=True)
-tr, va = split(ep)
-ctx = Context(episodes, tips, obj, target, ep, t, va, tr)   # training set as in train.py
+S = make_samples(episodes)
+tr, va = split(S["ep"])
+ctx = Context(episodes, S, va, tr)   # training set as in aina_fit.py
 
-runs = {name: (load_predictor(OUT / f, arch, OUT / s if s else None)(tips[va], obj[va]),
-               {"file": f, "arch": arch, "stats": s, "notes": notes})
-        for name, (f, arch, s, notes) in POLICIES.items()}
+missing = [f for f, _ in POLICIES.values() if not (OUT / f).exists()]
+assert not missing, f"not trained yet: {missing} (comment them out in POLICIES)"
+runs = {name: (load_predictor(OUT / f)(S["hand"][va], S["obj"][va], S["grasp_now"][va]), {"file": f, "arch": "aina", "notes": notes})
+        for name, (f, notes) in POLICIES.items()}
 if BASELINES:
-    runs.update({f"[{b}]": (p, {"arch": "baseline"}) for b, p in ctx.base.items()})
+    runs.update({f"[{b}]": ((p, ctx.base_grasp.get(b), None), {"arch": "baseline"}) for b, p in ctx.base.items()})
 
-for name, (pred, config) in runs.items():
-    m = ctx.evaluate(pred)
-    run = wandb.init(project="imitate-aria", group="eval", job_type="eval", name=f"eval: {name}",
-                     config={**config, "val": VAL, "val_samples": int(va.sum())})
+for name, ((pred, p_grasp, p_done), config) in runs.items():
+    m = ctx.evaluate(pred, p_grasp, p_done)
+    run = wandb.init(entity=WANDB_ENTITY, project=WANDB_PROJECT, group="eval", job_type="eval", name=f"eval: {name}",
+                     config={**config, "dataset": f"{REPO_ID}@{REVISION}", "val": VAL, "val_samples": int(va.sum())})
     for i, e in enumerate(ctx.per_step(pred)):
         wandb.log({"eval/seconds_ahead": (i + 1) / 10, "eval/err_cm": e}, step=i)
     run.summary.update({f"eval/{k}": v for k, v in m.items()})
     run.finish()
+    grasp = f"grasp acc {m['grasp_acc']:.3f}" if "grasp_acc" in m else "no grasp flag"
     print(f"{name:28} rmse {m['rmse_cm']:5.2f} cm  err@1s {m['err_1s_cm']:5.2f} cm  "
-          f"reach {m['reach_recall']:.2f}  speed {m['speed_ratio']:.2f}")
+          f"speed {m['speed_ratio']:.2f}  {grasp}")

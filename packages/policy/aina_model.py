@@ -7,8 +7,12 @@ Copied word for word, only glued into one file:
   aina/learning/networks/policy_head.py       DeterministicHead
   aina/learning/vector_neurons/vn_pp_learner.py  _init_models + forward  -> AinaPolicy at the bottom
 
-Only changes (marked CHANGED): a position code option "hand8" for our 8 hand points (AINA: 5 fingertips),
-and `utils` below, which only the unused predict_distribution=True branches of DeterministicHead need.
+Only changes (marked CHANGED): a position code option "hand<N>" for our N hand points (AINA: 5 fingertips;
+we use 3: wrist, index knuckle, pinky knuckle), a grasp head on the hand tokens (30 grasp-flag logits, one per
+future step), an optional done head of the same shape (is the task over at that step), an optional grasp-state
+input (a learned vector for hand open / closed / unknown now, added to the hand tokens before the transformer),
+an optional object label (a learned vector per object, e.g. cube / box, added to each object
+point's token before the transformer; AINA's object tokens carry no label), and `utils` below, which only the unused predict_distribution=True branches of DeterministicHead need.
 AINA is CC-BY-NC licensed (Meta Platforms, Inc. and affiliates); nanoGPT part MIT (Andrej Karpathy).
 """
 # Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -191,8 +195,8 @@ class GPT(nn.Module):
             self.position_encoding_size = 5
         elif config.position_encoding_type == "grasp_and_fingertips":
             self.position_encoding_size = 6
-        elif config.position_encoding_type == "hand8":  # CHANGED (imitate_aria): our 8 hand points
-            self.position_encoding_size = 8
+        elif config.position_encoding_type.startswith("hand"):  # CHANGED (imitate_aria): "hand<N>", our N hand points
+            self.position_encoding_size = int(config.position_encoding_type[4:])
         else:
             self.position_encoding_size = config.block_size
 
@@ -238,7 +242,7 @@ class GPT(nn.Module):
             if (
                 self.config.position_encoding_type == "fingertips"
                 or self.config.position_encoding_type == "grasp_and_fingertips"
-                or self.config.position_encoding_type == "hand8"  # CHANGED (imitate_aria)
+                or self.config.position_encoding_type.startswith("hand")  # CHANGED (imitate_aria)
             ):  # either fingertips or grasp_and_fingertips
                 pos = torch.arange(
                     0, self.position_encoding_size, dtype=torch.long, device=device
@@ -451,11 +455,16 @@ class DeterministicHead(nn.Module):
 OBS_HORIZON = 10        # dataset.obs_horizon
 PRED_HORIZON = 30       # dataset.pred_horizon
 NUM_OBJECT_POINTS = 500  # dataset.num_object_points
-N_HAND = 8              # task.action_dim / 3 (AINA: 15 / 3 = 5 fingertips)
+GRASP_OPEN, GRASP_CLOSED, GRASP_UNKNOWN = 0, 1, 2   # CHANGED: forward's grasp_state values
+N_HAND = 3              # task.action_dim / 3 (AINA: 15 / 3 = 5 fingertips). CHANGED: wrist, index / pinky knuckle
 
 
 class AinaPolicy(nn.Module):
-    def __init__(self):
+    def __init__(self, object_ids=None, grasp_input=False, done_head=False):
+        """object_ids (CHANGED, optional): (NUM_OBJECT_POINTS,) ints, which object each object token belongs to
+        (load_dataset.OBJECT_ID: 0 cube, 1 box). None: no object labels, as in AINA.
+        grasp_input (CHANGED): the model is also told whether the hand is closed now (forward's grasp_state).
+        done_head (CHANGED): a second flag head, the probability that the task is over at each future step."""
         super().__init__()
         self.encoder = VNMLP(
             in_channels=OBS_HORIZON,
@@ -473,7 +482,7 @@ class AinaPolicy(nn.Module):
                 n_embd=512,                     # learner.policy.output_dim
                 dropout=0.1,                    # learner.policy.dropout
                 use_position_encoding=True,     # learner.policy.use_position_encoding
-                position_encoding_type="hand8",  # CHANGED (imitate_aria): AINA "fingertips" (5 tokens)
+                position_encoding_type=f"hand{N_HAND}",  # CHANGED (imitate_aria): AINA "fingertips" (5 tokens)
             )
         )
 
@@ -488,7 +497,35 @@ class AinaPolicy(nn.Module):
             predict_distribution=False,         # learner.predict_distribution
         )
 
-    def forward(self, input_data, stddev=None, target=None):
+        # CHANGED (imitate_aria): grasp flag head, not in AINA. Mean of the hand tokens' features ->
+        # one logit per future step (sigmoid -> probability that the hand is closed then).
+        self.grasp_head = nn.Sequential(nn.Linear(512, 256), nn.ReLU(), nn.Linear(256, PRED_HORIZON))
+
+        # CHANGED (imitate_aria): object labels, not in AINA. One learned vector per object, the size of a token
+        # (64 * 3), added to that object's tokens; small init like GPT's position code (std 0.02).
+        # CHANGED (imitate_aria): the hand's grasp state now, not in AINA. One learned vector per state
+        # (GRASP_OPEN, GRASP_CLOSED, GRASP_UNKNOWN), the size of a token, added to the hand tokens.
+        self.grasp_emb = None
+        if grasp_input:
+            self.grasp_emb = nn.Embedding(3, 64 * 3)
+            torch.nn.init.normal_(self.grasp_emb.weight, mean=0.0, std=0.02)
+
+        # CHANGED (imitate_aria): done flag head, not in AINA; same shape and input as the grasp head.
+        self.done_head = None
+        if done_head:
+            self.done_head = nn.Sequential(nn.Linear(512, 256), nn.ReLU(), nn.Linear(256, PRED_HORIZON))
+
+        self.object_emb = None
+        if object_ids is not None:
+            ids = torch.as_tensor(object_ids, dtype=torch.long)
+            assert ids.shape == (NUM_OBJECT_POINTS,), ids.shape
+            self.register_buffer("object_ids", ids)
+            self.object_emb = nn.Embedding(int(ids.max()) + 1, 64 * 3)
+            torch.nn.init.normal_(self.object_emb.weight, mean=0.0, std=0.02)
+
+    def forward(self, input_data, stddev=None, target=None, grasp_state=None):
+        # CHANGED (imitate_aria): grasp_state (B,) ints, GRASP_OPEN / GRASP_CLOSED / GRASP_UNKNOWN (None: unknown
+        # for all); only used with grasp_input. Returns (tokens, grasp logits, done logits or None).
 
         # Project each point to a "token"
         # input_data: B, obs_horizon, num_total_points, 3
@@ -508,6 +545,18 @@ class AinaPolicy(nn.Module):
         )  # (B, repr_dim * 3, N)
         vn_repr_tokens = vn_repr_tokens.permute(0, 2, 1)  # (B, N, repr_dim * 3)
 
+        if self.object_emb is not None:  # CHANGED (imitate_aria): label the object tokens (the first NUM_OBJECT_POINTS)
+            label = torch.zeros_like(vn_repr_tokens[:1])
+            label[:, :NUM_OBJECT_POINTS] = self.object_emb(self.object_ids)
+            vn_repr_tokens = vn_repr_tokens + label
+
+        if self.grasp_emb is not None:  # CHANGED (imitate_aria): tell the hand tokens (the last N_HAND) the grasp state
+            if grasp_state is None:
+                grasp_state = torch.full((batch_size,), GRASP_UNKNOWN, device=input_data.device)
+            state = torch.zeros_like(vn_repr_tokens)
+            state[:, -N_HAND:] = self.grasp_emb(grasp_state.long())[:, None]
+            vn_repr_tokens = vn_repr_tokens + state
+
         # Input it to the policy
         features = self.policy(vn_repr_tokens)  # (B, N, out_features)
 
@@ -520,10 +569,17 @@ class AinaPolicy(nn.Module):
             },  # NOTE: This action_seq is only used for the diffusion head
         )
 
-        return pred_action
+        # CHANGED (imitate_aria): also the grasp logits (B, PRED_HORIZON), from the hand tokens (the last N_HAND)
+        hand_features = features[:, -N_HAND:].mean(dim=1)
+        grasp_logits = self.grasp_head(hand_features)
+        done_logits = None if self.done_head is None else self.done_head(hand_features)
+        return pred_action, grasp_logits, done_logits
 
-    def predict_action(self, input_data):
-        """From PointPolicy.predict_action: (B, 10, 500 + 8, 3) -> future hand points (B, 30, 8, 3)."""
-        pred_action = self.forward(input_data, stddev=None)
+    def predict_action(self, input_data, grasp_state=None):
+        """From PointPolicy.predict_action: (B, 10, 500 + N_HAND, 3) -> future hand points (B, 30, N_HAND, 3)
+        and (CHANGED) the grasp and done probabilities of each future step, (B, 30) each (done: None without
+        the head)."""
+        pred_action, grasp_logits, done_logits = self.forward(input_data, stddev=None, grasp_state=grasp_state)
         future_hand_points = pred_action[:, -N_HAND:, :].view(-1, N_HAND, PRED_HORIZON, 3)
-        return future_hand_points.permute(0, 2, 1, 3)
+        return (future_hand_points.permute(0, 2, 1, 3), torch.sigmoid(grasp_logits),
+                None if done_logits is None else torch.sigmoid(done_logits))
